@@ -6,6 +6,7 @@ on:
     paths:
       - 'feed.xml'
       - '**.html'
+  workflow_dispatch:
 
 permissions:
   contents: read
