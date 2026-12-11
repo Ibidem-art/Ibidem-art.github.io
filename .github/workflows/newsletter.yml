@@ -1,0 +1,180 @@
+name: Newsletter - Nouvel article
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'feed.xml'
+      - '**.html'
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  send-newsletter:
+    name: Envoi newsletter si nouvel article
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Restore last sent GUID cache
+        id: cache-guid
+        uses: actions/cache/restore@v4
+        with:
+          path: .guid-cache
+          key: newsletter-last-guid
+
+      - name: Read last sent GUID
+        id: last-guid
+        run: |
+          if [ -f .guid-cache/last-guid.txt ]; then
+            cat .guid-cache/last-guid.txt
+            echo "LAST_GUID=$(cat .guid-cache/last-guid.txt)" >> $GITHUB_OUTPUT
+          else
+            echo "LAST_GUID=" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Fetch RSS feed
+        id: fetch-feed
+        run: |
+          curl -sL "https://ibidem-art.fr/feed.xml" -o feed.xml
+          GUID=$(xmllint --xpath 'string(//item[1]/guid)' feed.xml 2>/dev/null || echo "")
+          TITLE=$(xmllint --xpath 'string(//item[1]/title)' feed.xml 2>/dev/null || echo "")
+          LINK=$(xmllint --xpath 'string(//item[1]/link)' feed.xml 2>/dev/null || echo "")
+          DESCRIPTION=$(xmllint --xpath 'string(//item[1]/description)' feed.xml 2>/dev/null || echo "")
+          CONTENT=$(xmllint --xpath 'string(//item[1]/content:encoded)' feed.xml 2>/dev/null || echo "")
+          PUBDATE=$(xmllint --xpath 'string(//item[1]/pubDate)' feed.xml 2>/dev/null || echo "")
+          CLEAN_GUID=$(echo "$GUID" | sed 's/?utm_source.*//')
+          echo "GUID=$CLEAN_GUID" >> $GITHUB_OUTPUT
+          echo "TITLE=$TITLE" >> $GITHUB_OUTPUT
+          echo "LINK=$LINK" >> $GITHUB_OUTPUT
+          ESC_DESC=$(echo "$DESCRIPTION" | sed 's/\\/\\\\/g' | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+          ESC_CONTENT=$(echo "$CONTENT" | sed 's/\\/\\\\/g' | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+          echo "DESCRIPTION=$ESC_DESC" >> $GITHUB_OUTPUT
+          echo "CONTENT=$ESC_CONTENT" >> $GITHUB_OUTPUT
+          echo "PUBDATE=$PUBDATE" >> $GITHUB_OUTPUT
+
+      - name: Check if new article
+        id: check-new
+        run: |
+          NEW_GUID="${{ steps.fetch-feed.outputs.GUID }}"
+          OLD_GUID="${{ steps.last-guid.outputs.LAST_GUID }}"
+          if [ -z "$NEW_GUID" ]; then
+            echo "❌ Impossible de lire le GUID du flux"
+            echo "IS_NEW=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          if [ "$NEW_GUID" = "$OLD_GUID" ]; then
+            echo "✅ Pas de nouvel article (GUID inchangé: $NEW_GUID)"
+            echo "IS_NEW=false" >> $GITHUB_OUTPUT
+          else
+            echo "🆕 Nouvel article détecté !"
+            echo "   Ancien GUID: $OLD_GUID"
+            echo "   Nouveau GUID: $NEW_GUID"
+            echo "IS_NEW=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create & Send MailerLite Campaign
+        if: steps.check-new.outputs.IS_NEW == 'true'
+        env:
+          MAILERLITE_API_KEY: ${{ secrets.MAILERLITE_API_KEY }}
+          GROUP_ID: ${{ secrets.MAILERLITE_GROUP_ID }}
+          TEMPLATE_ID: ${{ secrets.MAILERLITE_TEMPLATE_ID }}
+        run: |
+          set -euo pipefail
+          TITLE="${{ steps.fetch-feed.outputs.TITLE }}"
+          LINK="${{ steps.fetch-feed.outputs.LINK }}"
+          CONTENT="${{ steps.fetch-feed.outputs.CONTENT }}"
+          DESCRIPTION="${{ steps.fetch-feed.outputs.DESCRIPTION }}"
+          NEW_GUID="${{ steps.fetch-feed.outputs.GUID }}"
+          HTML_CONTENT="${CONTENT:-$DESCRIPTION}"
+          if [ -n "$TEMPLATE_ID" ] && [ "$TEMPLATE_ID" != "0" ]; then
+            CAMPAIGN_JSON=$(cat <<EOF
+            {
+              "name": "Newsletter: $TITLE",
+              "subject": "📖 Nouvel article : $TITLE",
+              "from": "Olivier MORICE",
+              "from_email": "olivier@ibidem-art.fr",
+              "groups": ["$GROUP_ID"],
+              "template_id": $TEMPLATE_ID,
+              "html": "$HTML_CONTENT"
+            }
+EOF
+            )
+          else
+            HTML_CONTENT=$(cat <<EOF
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>$TITLE</title>
+</head>
+<body style="font-family: Georgia, serif; line-height: 1.7; max-width: 680px; margin: 0 auto; padding: 20px; color: #2d2d2d;">
+  <div style="border-bottom: 2px solid #6e8fef; padding-bottom: 16px; margin-bottom: 24px;">
+    <p style="margin: 0; font-size: 13px; color: #6e8fef; text-transform: uppercase; letter-spacing: 0.8px;">Ibidem — Histoire de l'art</p>
+    <h1 style="margin: 8px 0 0; font-family: Rubik, sans-serif; font-size: 28px; color: #2d2d2d;">$TITLE</h1>
+  </div>
+  <div style="margin-bottom: 32px;">
+    $HTML_CONTENT
+  </div>
+  <div style="text-align: center; margin: 32px 0;">
+    <a href="$LINK" style="display: inline-block; background: #6e8fef; color: #fff; padding: 14px 28px; text-decoration: none; border-radius: 30px; font-weight: 600; font-family: Rubik, sans-serif;">Lire l'article complet</a>
+  </div>
+  <hr style="border: none; border-top: 1px solid #eaeaea; margin: 32px 0;">
+  <p style="font-size: 12px; color: #ababab; text-align: center; margin: 0;">
+    Vous recevez cet email car vous êtes abonné à la newsletter Ibidem.<br>
+    <a href="https://ibidem-art.fr" style="color: #6e8fef;">ibidem-art.fr</a> · 
+    <a href="{{unsubscribe_url}}" style="color: #ababab;">Se désabonner</a>
+  </p>
+</body>
+</html>
+EOF
+            )
+            CAMPAIGN_JSON=$(cat <<EOF
+            {
+              "name": "Newsletter: $TITLE",
+              "subject": "📖 Nouvel article : $TITLE",
+              "from": "Olivier MORICE",
+              "from_email": "olivier@ibidem-art.fr",
+              "groups": ["$GROUP_ID"],
+              "html": $(echo "$HTML_CONTENT" | jq -Rs .)
+            }
+EOF
+            )
+          fi
+          echo "📧 Création de la campagne..."
+          CREATE_RESP=$(curl -s -X POST "https://connect.mailerlite.com/api/v2/campaigns" \
+            -H "Content-Type: application/json" \
+            -H "X-MailerLite-ApiKey: $MAILERLITE_API_KEY" \
+            -d "$CAMPAIGN_JSON")
+          CAMPAIGN_ID=$(echo "$CREATE_RESP" | jq -r '.data.id // empty')
+          if [ -z "$CAMPAIGN_ID" ]; then
+            echo "❌ Erreur création campagne:"
+            echo "$CREATE_RESP" | jq .
+            exit 1
+          fi
+          echo "✅ Campagne créée: ID $CAMPAIGN_ID"
+          echo "📤 Envoi de la campagne..."
+          SEND_RESP=$(curl -s -X POST "https://connect.mailerlite.com/api/v2/campaigns/$CAMPAIGN_ID/actions/send" \
+            -H "Content-Type: application/json" \
+            -H "X-MailerLite-ApiKey: $MAILERLITE_API_KEY" \
+            -d '{}')
+          SEND_STATUS=$(echo "$SEND_RESP" | jq -r '.status // empty')
+          if [ "$SEND_STATUS" = "sent" ] || [ "$SEND_STATUS" = "sending" ]; then
+            echo "✅ Campagne envoyée !"
+          else
+            echo "⚠️ Statut envoi: $SEND_STATUS"
+            echo "$SEND_RESP" | jq .
+          fi
+          mkdir -p .guid-cache
+          echo "$NEW_GUID" > .guid-cache/last-guid.txt
+          echo "💾 GUID sauvegardé: $NEW_GUID"
+
+      - name: Save last sent GUID cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .guid-cache
+          key: newsletter-last-guid
